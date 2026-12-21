@@ -4,7 +4,6 @@
 
 #include <cstdint>
 
-#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -16,7 +15,7 @@ namespace {
 #  define __NR_pidfd_config 473
 #endif
 
-constexpr unsigned int PIDFD_EMPTY = O_CREAT;
+constexpr unsigned int PIDFD_EMPTY = 1U << 27;
 
 enum : unsigned int {
     PIDFD_CONFIG_SET_FD = 1,
@@ -104,28 +103,6 @@ struct pidfd_config_personality
     uint32_t persona;
     uint32_t reserved;
 };
-
-/* Just enough of `struct pidfd_info` for `PIDFD_GET_INFO` to give the pid. */
-struct pidfd_info_pid
-{
-    uint64_t mask;
-    uint64_t cgroupid;
-    uint32_t pid;
-    uint32_t tgid;
-    uint32_t ppid;
-    uint32_t ruid;
-    uint32_t rgid;
-    uint32_t euid;
-    uint32_t egid;
-    uint32_t suid;
-    uint32_t sgid;
-    uint32_t fsuid;
-    uint32_t fsgid;
-    int32_t exit_code;
-};
-
-constexpr uint64_t PIDFD_INFO_PID = 1ULL << 0;
-const unsigned long PIDFD_GET_INFO = _IOWR(0xFF, 11, struct pidfd_info_pid);
 
 template<typename T>
 int pidfdConfig(int fd, unsigned int cmd, const T & arg)
@@ -299,16 +276,12 @@ Pid Embryo::exec(
         .argv = reinterpret_cast<uintptr_t>(argv.data()),
         .envp = reinterpret_cast<uintptr_t>(envp.data()),
     };
-    AutoCloseFD pidFd = pidfdConfig(builder.get(), PIDFD_CONFIG_RUN, arg);
-    if (!pidFd)
+    /* The builder is now the process's pidfd. The process is our child,
+       so its pid stays ours until we reap it. */
+    pid_t pid = pidfdConfig(builder.get(), PIDFD_CONFIG_RUN, arg);
+    if (pid == -1)
         throw SysError("executing %s", PathFmt(program));
-
-    /* The process is our child, so its pid stays ours until we reap it. */
-    pidfd_info_pid info{};
-    info.mask = PIDFD_INFO_PID;
-    if (ioctl(pidFd.get(), PIDFD_GET_INFO, &info) == -1)
-        throw SysError("getting the pid of %s", PathFmt(program));
-    return Pid(static_cast<pid_t>(info.pid));
+    return Pid(pid);
 }
 
 } // namespace nix::linux
