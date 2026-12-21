@@ -3,6 +3,7 @@
 #include "nix/util/util.hh"
 
 #include <sys/procdesc.h>
+#include <sys/procctl.h>
 #include <unistd.h>
 
 /* The embryonic-process interface FreeBSD does not have yet. Each one is the
@@ -60,6 +61,26 @@ Embryo & Embryo::setCred(u_int flags, const struct setcred & cred)
     if (pdsetcred(procDesc.get(), flags, &cred, sizeof(cred)) == -1)
         throw SysError("setting the credentials of process %d", pid);
     return *this;
+}
+
+Embryo & Embryo::setIds(uid_t uid, gid_t gid, std::optional<std::vector<gid_t>> groups)
+{
+    struct setcred cred = SETCRED_INITIALIZER;
+    u_int flags = SETCREDF_UID | SETCREDF_RUID | SETCREDF_SVUID | SETCREDF_GID | SETCREDF_RGID | SETCREDF_SVGID;
+    cred.sc_uid = cred.sc_ruid = cred.sc_svuid = uid;
+    cred.sc_gid = cred.sc_rgid = cred.sc_svgid = gid;
+    if (groups) {
+        cred.sc_supp_groups_nb = groups->size();
+        cred.sc_supp_groups = groups->data();
+        flags |= SETCREDF_SUPP_GROUPS;
+    }
+    return setCred(flags, cred);
+}
+
+Embryo & Embryo::noNewPrivs()
+{
+    int enable = PROC_NO_NEW_PRIVS_ENABLE;
+    return procctl(PROC_NO_NEW_PRIVS_CTL, &enable);
 }
 
 Embryo & Embryo::setRlimit(int resource, const struct rlimit & limit)

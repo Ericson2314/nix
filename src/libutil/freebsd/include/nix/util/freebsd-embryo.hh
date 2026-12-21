@@ -5,6 +5,8 @@
 #include "nix/util/processes.hh"
 #include "nix/util/types.hh"
 
+#include <optional>
+#include <vector>
 #include <filesystem>
 
 #include <fcntl.h>
@@ -69,6 +71,17 @@ public:
      * Set the process's credentials, as `setcred(2)`.
      */
     Embryo & setCred(u_int flags, const struct setcred & cred);
+
+    /**
+     * Set the process's real, effective and saved ids, and, if `groups` is
+     * given, its supplementary groups. A portable form of `setCred()`.
+     */
+    Embryo & setIds(uid_t uid, gid_t gid, std::optional<std::vector<gid_t>> groups = std::nullopt);
+
+    /**
+     * Set the process's `no_new_privs` attribute, as `PROC_NO_NEW_PRIVS_CTL`.
+     */
+    Embryo & noNewPrivs();
 
     /**
      * Set one of the process's resource limits, as `setrlimit(2)`.

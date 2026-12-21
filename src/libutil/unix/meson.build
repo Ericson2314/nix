@@ -81,6 +81,7 @@ sources += files(
   'file-descriptor.cc',
   'file-system-at.cc',
   'file-system.cc',
+  'embryo-spawn.cc',
   'processes.cc',
   'signals.cc',
   'users.cc',

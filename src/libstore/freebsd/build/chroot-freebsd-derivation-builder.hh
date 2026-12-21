@@ -27,7 +27,7 @@ struct ChrootFreeBSDDerivationBuilder : ChrootDerivationBuilder, FreeBSDDerivati
 
     void startChild(Descriptor builderOut) override;
 
-    freebsd::Embryo & confineEmbryo(freebsd::Embryo & embryo) override;
+    Embryo & confineEmbryo(Embryo & embryo) override;
 
     void enterChroot() override;
 

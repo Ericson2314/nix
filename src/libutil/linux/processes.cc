@@ -11,6 +11,7 @@
 #include "linux/linux-namespaces-private.hh"
 #include "unix/signals-private.hh"
 #include "unix/current-process-private.hh"
+#include "unix/embryo-spawn-private.hh"
 #include "util-unix-config-private.hh"
 
 #include <cstring>
@@ -328,6 +329,20 @@ static Strings prepareEnvironmentStrings(const StringMap & environment)
 
 Pid spawnProgram(const SpawnOptions & options, std::span<const FdRedirection> fdr)
 {
+    /* With process builders, set up an empty process from the outside rather
+       than vforking: none of our code runs in the child. They cannot restore
+       a mount namespace we left, so keep vfork for that. */
+    if (embryosSupported() && !(havePrivateMountNs && options.restoreMounts)) {
+        Embryo embryo;
+        /* A forked child would share all our namespaces. */
+        embryo.shareNamespaces(
+            CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWCGROUP | CLONE_NEWNET
+            | CLONE_NEWTIME);
+        if (options.dieWithParent)
+            embryo.dieWithParent();
+        return unix::spawnProgramInEmbryo(embryo, options, fdr);
+    }
+
     /* Pipe that the child reports errors through. */
     Pipe childErrorPipe;
     childErrorPipe.create();

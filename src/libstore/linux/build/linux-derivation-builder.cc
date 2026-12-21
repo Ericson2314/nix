@@ -105,19 +105,10 @@ static int mount_setattr(int dirfd, const char * path, unsigned int flags, struc
 
 namespace nix {
 
-void setupSeccomp(const LocalSettings & localSettings)
-{
-    if (!localSettings.filterSyscalls)
-        return;
-
 #if HAVE_SECCOMP
-    scmp_filter_ctx ctx;
-
-    if (!(ctx = seccomp_init(SCMP_ACT_ALLOW)))
-        throw SysError("unable to initialize seccomp mode 2");
-
-    Finally cleanup([&]() { seccomp_release(ctx); });
-
+/* Add the rules of the builders' seccomp filter to `ctx`. */
+static void addSeccompRules(scmp_filter_ctx ctx, const LocalSettings & localSettings)
+{
     constexpr std::string_view nativeSystem = NIX_LOCAL_SYSTEM;
 
     if (nativeSystem == "x86_64-linux" && seccomp_arch_add(ctx, SCMP_ARCH_X86) != 0)
@@ -197,13 +188,69 @@ void setupSeccomp(const LocalSettings & localSettings)
 
     if (seccomp_attr_set(ctx, SCMP_FLTATR_CTL_NNP, localSettings.allowNewPrivileges ? 0 : 1) != 0)
         throw SysError("unable to set 'no new privileges' seccomp attribute");
+}
+#endif
+
+/* The error when syscall filtering is wanted but unavailable. */
+[[noreturn]] static void noSeccomp()
+{
+    throw Error(
+        "seccomp is not supported on this platform; "
+        "you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!");
+}
+
+void setupSeccomp(const LocalSettings & localSettings)
+{
+    if (!localSettings.filterSyscalls)
+        return;
+
+#if HAVE_SECCOMP
+    scmp_filter_ctx ctx;
+
+    if (!(ctx = seccomp_init(SCMP_ACT_ALLOW)))
+        throw SysError("unable to initialize seccomp mode 2");
+
+    Finally cleanup([&]() { seccomp_release(ctx); });
+
+    addSeccompRules(ctx, localSettings);
 
     if (seccomp_load(ctx) != 0)
         throw SysError("unable to load seccomp BPF program");
 #else
-    throw Error(
-        "seccomp is not supported on this platform; "
-        "you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!");
+    noSeccomp();
+#endif
+}
+
+std::optional<std::vector<struct sock_filter>> seccompProgram(const LocalSettings & localSettings)
+{
+    if (!localSettings.filterSyscalls)
+        return std::nullopt;
+
+#if HAVE_SECCOMP
+    scmp_filter_ctx ctx;
+
+    if (!(ctx = seccomp_init(SCMP_ACT_ALLOW)))
+        throw SysError("unable to initialize seccomp mode 2");
+
+    Finally cleanup([&]() { seccomp_release(ctx); });
+
+    addSeccompRules(ctx, localSettings);
+
+    /* libseccomp writes the program to a file descriptor. */
+    AutoCloseFD fd = memfd_create("nix-seccomp", MFD_CLOEXEC);
+    if (!fd)
+        throw SysError("creating a memfd for the seccomp BPF program");
+    if (int err = seccomp_export_bpf(ctx, fd.get()); err != 0)
+        throw SysError(-err, "exporting the seccomp BPF program");
+    auto size = lseek(fd.get(), 0, SEEK_END);
+    if (size == -1)
+        throw SysError("measuring the seccomp BPF program");
+    std::vector<struct sock_filter> program(size / sizeof(struct sock_filter));
+    if (pread(fd.get(), program.data(), size, 0) != size)
+        throw SysError("reading the seccomp BPF program");
+    return program;
+#else
+    noSeccomp();
 #endif
 }
 
@@ -492,6 +539,43 @@ void LinuxDerivationBuilder::enterChroot()
            which might not be exactly true in case of FODs that download content the internet. */
         .disableASLR = true,
     });
+}
+
+void LinuxDerivationBuilder::startChild(Descriptor builderOut)
+{
+    if (!startChildInEmbryo(builderOut))
+        UnixDerivationBuilderImpl::startChild(builderOut);
+}
+
+/* Every namespace type a process builder asks about. */
+static constexpr int allNamespaces = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID
+                                     | CLONE_NEWCGROUP | CLONE_NEWNET | CLONE_NEWTIME;
+
+Embryo & LinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
+{
+    /* Without a sandbox, the builder shares all our namespaces, as a forked
+       child would. */
+    embryo.shareNamespaces(allNamespaces);
+    return UnixDerivationBuilderImpl::confineEmbryo(embryo);
+}
+
+Embryo & LinuxDerivationBuilder::restrictEmbryo(Embryo & embryo)
+{
+    using namespace linux;
+
+    if (auto program = seccompProgram(localSettings)) {
+        struct sock_fprog filter = {
+            .len = static_cast<unsigned short>(program->size()),
+            .filter = program->data(),
+        };
+        embryo.setSeccomp(filter);
+    }
+
+    return embryo.setPersonality(personalityFor({
+        .system = drv.platform,
+        /* As in enterChroot(). */
+        .disableASLR = true,
+    }));
 }
 
 uid_t ChrootLinuxDerivationBuilder::sandboxUid()

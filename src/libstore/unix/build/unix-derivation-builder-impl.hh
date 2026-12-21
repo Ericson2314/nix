@@ -7,6 +7,7 @@
 #include "nix/store/local-store.hh"
 #include "nix/store/user-lock.hh"
 #include "nix/util/os-filename.hh"
+#include "nix/util/embryo.hh"
 
 namespace nix {
 
@@ -244,6 +245,44 @@ protected:
      * The builder's environment, as `name=value` strings.
      */
     Strings getBuilderEnv();
+
+#if NIX_HAVE_EMBRYO
+    /**
+     * Start the builder as an embryonic process, set up entirely from the
+     * outside by configureEmbryo(), rather than as a forked copy of us that
+     * sets itself up in runChild().
+     *
+     * @return Whether it did. It does not for builtin builders, which are our
+     * own code rather than a program and so can only run in a forked copy of
+     * us, nor where embryos are not supported.
+     */
+    bool startChildInEmbryo(Descriptor builderOut);
+
+    /**
+     * Configure the embryonic builder process: what runChild() and
+     * commonChildInit() do in a forked child, done from the outside. This
+     * only sets it up; startChildInEmbryo() launches it as a separate step.
+     *
+     * @param builderOut The master side of the pseudoterminal for the log.
+     */
+    Embryo & configureEmbryo(Embryo & embryo, Descriptor builderOut);
+
+    /**
+     * Give the embryonic builder process its root and its working directory,
+     * the build directory, and confine it otherwise. Called by
+     * configureEmbryo() while it still has our credentials. By default: our
+     * root.
+     */
+    virtual Embryo & confineEmbryo(Embryo & embryo);
+
+    /**
+     * Restrict what the embryonic builder process may do, e.g. with a
+     * syscall filter. Called by configureEmbryo() after setting
+     * `no_new_privs` and before changing its credentials. By default,
+     * nothing.
+     */
+    virtual Embryo & restrictEmbryo(Embryo & embryo);
+#endif
 
 #if NIX_WITH_AWS_AUTH
     /**

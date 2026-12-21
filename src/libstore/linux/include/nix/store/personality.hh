@@ -15,6 +15,12 @@ struct PersonalityArgs
     bool disableASLR;
 };
 
+/**
+ * The personality that `setPersonality()` would set, as `personality(2)`
+ * takes it.
+ */
+unsigned long personalityFor(PersonalityArgs args);
+
 void setPersonality(PersonalityArgs args);
 
 } // namespace nix::linux
