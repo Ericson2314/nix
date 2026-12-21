@@ -22,6 +22,7 @@
 #include <cassert>
 #include <cstdint>
 #include <atomic>
+#include <thread>
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -655,6 +656,12 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
 
 void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
 {
+    usingUserNamespace = userNamespacesSupported();
+
+    /* Set the builder up from the outside, without forking, when we can. */
+    if (canSandboxEmbryo() && startChildInEmbryo(builderOut))
+        return;
+
     RunChildArgs args{
 #if NIX_WITH_AWS_AUTH
         .awsCredentials = preResolveAwsCredentials(),
@@ -791,23 +798,7 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
                 "cannot perform a sandboxed build because user namespaces are not enabled; check /proc/sys/user/max_user_namespaces");
     }
 
-    /* Now that we know the sandbox uid/gid, we can write
-       /etc/passwd and /etc/group. */
-    writeFile(
-        chrootRootDir / "etc" / "passwd",
-        fmt("root:x:0:0:Nix build user:%3%:/noshell\n"
-            "nixbld:x:%1%:%2%:Nix build user:%3%:/noshell\n"
-            "nobody:x:65534:65534:Nobody:/:/noshell\n",
-            sandboxUid(),
-            sandboxGid(),
-            store->getLocalSettings().sandboxBuildDir.get().native()));
-
-    writeFile(
-        chrootRootDir / "etc" / "group",
-        fmt("root:x:0:\n"
-            "nixbld:!:%1%:\n"
-            "nogroup:x:65534:\n",
-            sandboxGid()));
+    writeSandboxUsers();
 
     /* Save the mount- and user namespace of the child. We have to do this
      * *before* the child does a chroot. */
@@ -829,6 +820,232 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
     /* Signal the builder that we've updated its user namespace. */
     writeFull(userNamespaceSync.writeSide.get(), "1\n");
     userNamespaceSyncDone = true;
+}
+
+bool ChrootLinuxDerivationBuilder::canSandboxEmbryo()
+{
+    return embryosSupported() && !drv.isBuiltin() && !usingUserNamespace && buildUser && !cgroup
+           && !drvOptions.useUidRange(drv) && !drvOptions.getRequiredSystemFeatures(drv).count("recursive-nix");
+}
+
+/* Mount a new instance of the filesystem `fsType`, configured with
+   `options`, at `target` in the detached tree `tree`. */
+static void graftNewFs(
+    Descriptor tree,
+    const std::filesystem::path & target,
+    const char * fsType,
+    const std::vector<std::pair<std::string, std::string>> & options,
+    std::optional<std::pair<std::string, Descriptor>> fdOption = std::nullopt)
+{
+    AutoCloseFD fsFd = syscall(SYS_fsopen, fsType, FSOPEN_CLOEXEC);
+    if (!fsFd)
+        throw SysError("creating a %s filesystem", fsType);
+    for (auto & [key, value] : options)
+        if (syscall(SYS_fsconfig, fsFd.get(), FSCONFIG_SET_STRING, key.c_str(), value.c_str(), 0) == -1)
+            throw SysError("setting %s=%s on a %s filesystem", key, value, fsType);
+    if (fdOption
+        && syscall(SYS_fsconfig, fsFd.get(), FSCONFIG_SET_FD, fdOption->first.c_str(), nullptr, fdOption->second)
+               == -1)
+        throw SysError("setting %s on a %s filesystem", fdOption->first, fsType);
+    if (syscall(SYS_fsconfig, fsFd.get(), FSCONFIG_CMD_CREATE, nullptr, nullptr, 0) == -1)
+        throw SysError("creating a %s filesystem", fsType);
+    AutoCloseFD mountFd = syscall(SYS_fsmount, fsFd.get(), FSMOUNT_CLOEXEC, 0);
+    if (!mountFd)
+        throw SysError("mounting a %s filesystem", fsType);
+    if (move_mount(mountFd.get(), "", tree, target.c_str(), MOVE_MOUNT_F_EMPTY_PATH) == -1)
+        throw SysError("mounting a %s filesystem at %s in the sandbox", fsType, PathFmt(target));
+}
+
+void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs)
+{
+    /* This is what enterChroot() builds in a private mount namespace before
+       pivoting into it, built instead as a tree of mounts that is in no mount
+       namespace: a detached clone of the chroot directory, with the rest
+       grafted onto it. Nothing else can see it, and it goes away with its last
+       user, so there is nothing to make private or to unmount afterwards. */
+    prepareSandboxDev();
+
+    sandboxTree = open_tree(AT_FDCWD, chrootRootDir.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+    if (!sandboxTree)
+        throw SysError("cloning the sandbox directory %s", PathFmt(chrootRootDir));
+
+    /* Bind-mount all the directories from the "host" filesystem that we want
+       in the chroot environment. */
+    for (const auto & [target, chrootPath] : pathsInChroot) {
+        if (chrootPath.source == "/proc")
+            continue; // backwards compatibility
+        const bool isTargetInStore = store->isInStore(target.native());
+        doBind(
+            chrootPath.source,
+            sandboxTree.get(),
+            target.relative_path(),
+            chrootRootDir,
+            chrootPath.optional,
+            /*readOnly=*/isTargetInStore,
+            /*noSuid=*/isTargetInStore);
+    }
+
+    /* A new instance of procfs on /proc, for the builder's PID namespace. */
+    createDirs(chrootRootDir / "proc");
+    graftNewFs(sandboxTree.get(), "proc", "proc", {}, std::pair<std::string, Descriptor>{"pidns", pidNs});
+
+    /* A new tmpfs on /dev/shm, so that whatever the builder puts there is
+       cleaned up automatically. */
+    if (pathExists("/dev/shm"))
+        graftNewFs(sandboxTree.get(), "dev/shm", "tmpfs", {{"size", store->getLocalSettings().sandboxShmSize}});
+
+    /* A new devpts on /dev/pts. */
+    if (pathExists("/dev/pts/ptmx") && !pathExists(chrootRootDir / "dev" / "ptmx")
+        && !pathsInChroot.count("/dev/pts")) {
+        graftNewFs(sandboxTree.get(), "dev/pts", "devpts", {{"mode", "0620"}, {"ptmxmode", "0666"}});
+        createSymlink("/dev/pts/ptmx", chrootRootDir / "dev" / "ptmx");
+    }
+
+    /* Make /etc unwritable */
+    chmod(chrootRootDir / "etc", 0555);
+}
+
+Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
+{
+    /* The namespaces enterChroot() and startChild() give a forked child. No
+       mount namespace: the builder's root is in a tree that is in none. */
+    embryo.setNamespace(CLONE_NEWUSER, false)
+        .setNamespace(CLONE_NEWPID, true)
+        .setNamespace(CLONE_NEWIPC, true)
+        .setNamespace(CLONE_NEWUTS, true)
+        .setNamespace(CLONE_NEWNET, derivationType.isSandboxed())
+        .setNamespace(CLONE_NEWCGROUP, false)
+        .setNamespace(CLONE_NEWTIME, false);
+
+    /* Set up the new UTS and network namespaces from a thread that enters
+       them, rather than from the builder itself. Only that thread enters
+       them, and it exits when done. */
+    auto utsNs = embryo.namespaceFd(CLONE_NEWUTS);
+    auto netNs = derivationType.isSandboxed() ? embryo.namespaceFd(CLONE_NEWNET) : AutoCloseFD{};
+    std::exception_ptr error;
+    std::thread([&] {
+        try {
+            if (setns(utsNs.get(), CLONE_NEWUTS) == -1)
+                throw SysError("entering the sandbox's UTS namespace");
+            /* Set the hostname etc. to fixed values. */
+            char hostname[] = "localhost";
+            if (sethostname(hostname, sizeof(hostname)) == -1)
+                throw SysError("cannot set host name");
+            char domainname[] = "(none)"; // kernel default
+            if (setdomainname(domainname, sizeof(domainname)) == -1)
+                throw SysError("cannot set domain name");
+
+            if (netNs) {
+                if (setns(netNs.get(), CLONE_NEWNET) == -1)
+                    throw SysError("entering the sandbox's network namespace");
+                /* Initialise the loopback interface. */
+                AutoCloseFD fd(socket(PF_INET, SOCK_DGRAM, IPPROTO_IP));
+                if (!fd)
+                    throw SysError("cannot open IP socket");
+                using namespace std::string_view_literals;
+                struct ifreq ifr = {};
+                std::ranges::copy("lo"sv, ifr.ifr_name);
+                ifr.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+                if (ioctl(fd.get(), SIOCSIFFLAGS, &ifr) == -1)
+                    throw SysError("cannot set loopback interface flags");
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+    }).join();
+    if (error)
+        std::rethrow_exception(error);
+
+    writeSandboxUsers();
+    makeSandboxTree(embryo.namespaceFd(CLONE_NEWPID).get());
+
+    /* The build directory, as the builder sees it. */
+    auto buildDir = openat(sandboxTree.get(), tmpDirInSandbox().relative_path().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (buildDir == -1)
+        throw SysError("opening the build directory in the sandbox");
+    AutoCloseFD buildDirFd = buildDir;
+    return embryo.chroot(sandboxTree.get()).chdir(buildDirFd.get());
+}
+
+void ChrootLinuxDerivationBuilder::prepareSandboxDev()
+{
+    /* Set up a nearly empty /dev, unless the user asked to
+       bind-mount the host /dev. */
+    Strings ss;
+    if (pathsInChroot.find("/dev") == pathsInChroot.end()) {
+        createDirs(chrootRootDir / "dev" / "shm");
+        createDirs(chrootRootDir / "dev" / "pts");
+        ss.push_back("/dev/full");
+        if (systemFeatures.count("kvm")) {
+            if (pathExists("/dev/kvm")) {
+                ss.push_back("/dev/kvm");
+            } else {
+                warn(
+                    "KVM is enabled in system-features but /dev/kvm is not available. "
+                    "QEMU builds may fall back to slow emulation. "
+                    "Consider removing 'kvm' from system-features in nix.conf if KVM is not supported on this system.");
+            }
+        }
+        ss.push_back("/dev/null");
+        ss.push_back("/dev/random");
+        ss.push_back("/dev/tty");
+        ss.push_back("/dev/urandom");
+        ss.push_back("/dev/zero");
+        createSymlink("/proc/self/fd", chrootRootDir / "dev" / "fd");
+        createSymlink("/proc/self/fd/0", chrootRootDir / "dev" / "stdin");
+        createSymlink("/proc/self/fd/1", chrootRootDir / "dev" / "stdout");
+        createSymlink("/proc/self/fd/2", chrootRootDir / "dev" / "stderr");
+    }
+
+    /* Fixed-output derivations typically need to access the
+       network, so give them access to /etc/resolv.conf and so
+       on. */
+    if (!derivationType.isSandboxed()) {
+        // Only use nss functions to resolve hosts and
+        // services. Don’t use it for anything else that may
+        // be configured for this system. This limits the
+        // potential impurities introduced in fixed-outputs.
+        writeFile(chrootRootDir / "etc" / "nsswitch.conf", "hosts: files dns\nservices: files\n");
+
+        /* N.B. it is realistic that these paths might not exist. It
+           happens when testing Nix building fixed-output derivations
+           within a pure derivation. */
+        for (auto & path : {"/etc/resolv.conf", "/etc/services", "/etc/hosts"})
+            if (pathExists(path))
+                ss.push_back(path);
+
+        if (auto & caFile = fileTransferSettings.caFile.get()) {
+            if (pathExists(*caFile))
+                pathsInChroot.try_emplace(
+                    "/etc/ssl/certs/ca-certificates.crt", canonPath(caFile->native(), true), true);
+        }
+    }
+
+    for (auto & i : ss) {
+        // For backwards-compatibility, resolve all the symlinks in the
+        // chroot paths.
+        auto canonicalPath = canonPath(i, true);
+        pathsInChroot.emplace(i, canonicalPath);
+    }
+}
+
+void ChrootLinuxDerivationBuilder::writeSandboxUsers()
+{
+    writeFile(
+        chrootRootDir / "etc" / "passwd",
+        fmt("root:x:0:0:Nix build user:%3%:/noshell\n"
+            "nixbld:x:%1%:%2%:Nix build user:%3%:/noshell\n"
+            "nobody:x:65534:65534:Nobody:/:/noshell\n",
+            sandboxUid(),
+            sandboxGid(),
+            store->getLocalSettings().sandboxBuildDir.get().native()));
+
+    writeFile(
+        chrootRootDir / "etc" / "group",
+        fmt("root:x:0:\n"
+            "nixbld:!:%1%:\n"
+            "nogroup:x:65534:\n",
+            sandboxGid()));
 }
 
 void ChrootLinuxDerivationBuilder::enterChroot()
@@ -895,64 +1112,7 @@ void ChrootLinuxDerivationBuilder::enterChroot()
     if (mount(0, chrootStoreDir.c_str(), 0, MS_SHARED, 0) == -1)
         throw SysError("unable to make %s shared", PathFmt(chrootStoreDir));
 
-    /* Set up a nearly empty /dev, unless the user asked to
-       bind-mount the host /dev. */
-    Strings ss;
-    if (pathsInChroot.find("/dev") == pathsInChroot.end()) {
-        createDirs(chrootRootDir / "dev" / "shm");
-        createDirs(chrootRootDir / "dev" / "pts");
-        ss.push_back("/dev/full");
-        if (systemFeatures.count("kvm")) {
-            if (pathExists("/dev/kvm")) {
-                ss.push_back("/dev/kvm");
-            } else {
-                warn(
-                    "KVM is enabled in system-features but /dev/kvm is not available. "
-                    "QEMU builds may fall back to slow emulation. "
-                    "Consider removing 'kvm' from system-features in nix.conf if KVM is not supported on this system.");
-            }
-        }
-        ss.push_back("/dev/null");
-        ss.push_back("/dev/random");
-        ss.push_back("/dev/tty");
-        ss.push_back("/dev/urandom");
-        ss.push_back("/dev/zero");
-        createSymlink("/proc/self/fd", chrootRootDir / "dev" / "fd");
-        createSymlink("/proc/self/fd/0", chrootRootDir / "dev" / "stdin");
-        createSymlink("/proc/self/fd/1", chrootRootDir / "dev" / "stdout");
-        createSymlink("/proc/self/fd/2", chrootRootDir / "dev" / "stderr");
-    }
-
-    /* Fixed-output derivations typically need to access the
-       network, so give them access to /etc/resolv.conf and so
-       on. */
-    if (!derivationType.isSandboxed()) {
-        // Only use nss functions to resolve hosts and
-        // services. Don’t use it for anything else that may
-        // be configured for this system. This limits the
-        // potential impurities introduced in fixed-outputs.
-        writeFile(chrootRootDir / "etc" / "nsswitch.conf", "hosts: files dns\nservices: files\n");
-
-        /* N.B. it is realistic that these paths might not exist. It
-           happens when testing Nix building fixed-output derivations
-           within a pure derivation. */
-        for (auto & path : {"/etc/resolv.conf", "/etc/services", "/etc/hosts"})
-            if (pathExists(path))
-                ss.push_back(path);
-
-        if (auto & caFile = fileTransferSettings.caFile.get()) {
-            if (pathExists(*caFile))
-                pathsInChroot.try_emplace(
-                    "/etc/ssl/certs/ca-certificates.crt", canonPath(caFile->native(), true), true);
-        }
-    }
-
-    for (auto & i : ss) {
-        // For backwards-compatibility, resolve all the symlinks in the
-        // chroot paths.
-        auto canonicalPath = canonPath(i, true);
-        pathsInChroot.emplace(i, canonicalPath);
-    }
+    prepareSandboxDev();
 
     /* We really do have to reopen the dirfd in the child, otherwise move_mount dies with EINVAL. */
     auto chrootRootDirFd = valueOr(
@@ -1097,6 +1257,7 @@ BuilderExit ChrootLinuxDerivationBuilder::unprepareBuild()
 {
     sandboxMountNamespace = -1;
     sandboxUserNamespace = -1;
+    sandboxTree = -1;
 
     return UnixDerivationBuilderImpl::unprepareBuild();
 }

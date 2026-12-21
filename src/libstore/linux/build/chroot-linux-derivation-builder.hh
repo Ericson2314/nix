@@ -54,6 +54,43 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
 
     void enterChroot() override;
 
+    /**
+     * Whether the sandboxed builder can be set up from the outside, as an
+     * embryonic process, rather than by itself in a forked child. Not yet
+     * with a user namespace, cgroups, a uid range, or recursive Nix.
+     */
+    bool canSandboxEmbryo();
+
+    /**
+     * The sandbox's mount tree, built from the outside by
+     * makeSandboxTree() as a detached tree: the embryonic builder gets its
+     * root there, and is in no mount namespace at all.
+     */
+    AutoCloseFD sandboxTree;
+
+    /**
+     * Build `sandboxTree`, with a /proc for the PID namespace `pidNs`.
+     */
+    void makeSandboxTree(Descriptor pidNs);
+
+    /**
+     * Choose the embryonic builder's namespaces and set them up, and give
+     * it its root in `sandboxTree`.
+     */
+    Embryo & confineEmbryo(Embryo & embryo) override;
+
+    /**
+     * Set up the sandbox's /dev, and the files fixed-output derivations
+     * get, in the chroot directory and `pathsInChroot`.
+     */
+    void prepareSandboxDev();
+
+    /**
+     * Write the sandbox's /etc/passwd and /etc/group, once its uid and
+     * gid are known.
+     */
+    void writeSandboxUsers();
+
     void setUser() override;
 
     BuilderExit unprepareBuild() override;

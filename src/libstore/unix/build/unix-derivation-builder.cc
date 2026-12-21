@@ -1152,6 +1152,8 @@ bool UnixDerivationBuilderImpl::startChildInEmbryo(Descriptor builderOut)
     if (drv.isBuiltin() || !embryosSupported())
         return false;
 
+    printMsg(lvlTalkative, "setting up the builder from the outside, as an embryonic process");
+
     Embryo embryo;
     configureEmbryo(embryo, builderOut);
 
