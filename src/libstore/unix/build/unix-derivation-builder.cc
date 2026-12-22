@@ -1204,9 +1204,13 @@ Embryo & UnixDerivationBuilderImpl::configureEmbryo(Embryo & embryo, Descriptor 
        signal to preserve and no window in which killUser() would miss it.
        Preserve supplementary groups of the build user, to allow admins to
        specify groups such as "kvm". */
+    return setEmbryoUser(embryo);
+}
+
+Embryo & UnixDerivationBuilderImpl::setEmbryoUser(Embryo & embryo)
+{
     if (buildUser)
         embryo.setIds(buildUser->getUID(), buildUser->getGID(), buildUser->getSupplementaryGIDs());
-
     return embryo;
 }
 

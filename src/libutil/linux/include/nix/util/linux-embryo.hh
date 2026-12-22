@@ -115,6 +115,28 @@ public:
     Embryo & shareNamespaces(int types);
 
     /**
+     * Map the ids from `insideUid` and `insideGid` on in the process's user
+     * namespace, which has to be new, to `count` ids of ours from
+     * `outsideUid` and `outsideGid` on, as by writing to `/proc/<pid>/uid_map`
+     * and `gid_map`.
+     *
+     * @param denySetgroups Forbid `setgroups(2)` in the namespace.
+     */
+    Embryo & setIdMaps(
+        uid_t insideUid,
+        uid_t outsideUid,
+        gid_t insideGid,
+        gid_t outsideGid,
+        uint32_t count,
+        bool denySetgroups);
+
+    /**
+     * Start the process in the cgroup whose directory `cgroupFd` refers to. If
+     * it gets a new cgroup namespace after this, that is the root of it.
+     */
+    Embryo & setCgroup(Descriptor cgroupFd);
+
+    /**
      * Open the process's namespace of type `type`, e.g. to set it up.
      */
     AutoCloseFD namespaceFd(int type);

@@ -276,6 +276,12 @@ protected:
     virtual Embryo & confineEmbryo(Embryo & embryo);
 
     /**
+     * Give the embryonic builder process the user that it runs as. Called by
+     * configureEmbryo() last. By default: the build user, if there is one.
+     */
+    virtual Embryo & setEmbryoUser(Embryo & embryo);
+
+    /**
      * Restrict what the embryonic builder process may do, e.g. with a
      * syscall filter. Called by configureEmbryo() after setting
      * `no_new_privs` and before changing its credentials. By default,

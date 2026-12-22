@@ -31,6 +31,8 @@ enum : unsigned int {
     PIDFD_CONFIG_SET_PERSONALITY = 11,
     PIDFD_CONFIG_START = 12,
     PIDFD_CONFIG_SET_ARGS = 13,
+    PIDFD_CONFIG_SET_ID_MAP = 14,
+    PIDFD_CONFIG_SET_CGROUP = 15,
 };
 
 struct pidfd_config_fd
@@ -89,6 +91,32 @@ struct pidfd_config_load
     int32_t dirfd;
     uint32_t flags;
     uint64_t path;
+};
+
+constexpr uint32_t PIDFD_ID_MAP_UID = 1;
+constexpr uint32_t PIDFD_ID_MAP_GID = 2;
+constexpr uint32_t PIDFD_ID_MAP_DENY_SETGROUPS = 1U << 0;
+
+struct pidfd_id_extent
+{
+    uint32_t first;
+    uint32_t lower_first;
+    uint32_t count;
+};
+
+struct pidfd_config_id_map
+{
+    uint64_t extents;
+    uint32_t nr_extents;
+    uint32_t type;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+struct pidfd_config_cgroup
+{
+    int32_t fd;
+    uint32_t reserved;
 };
 
 struct pidfd_config_args
@@ -238,6 +266,39 @@ Embryo & Embryo::shareNamespaces(int types)
     for (int bit = 1; bit; bit <<= 1)
         if (types & bit)
             setNamespace(bit, false);
+    return *this;
+}
+
+Embryo & Embryo::setIdMaps(
+    uid_t insideUid, uid_t outsideUid, gid_t insideGid, gid_t outsideGid, uint32_t count, bool denySetgroups)
+{
+    auto set = [&](uint32_t type, uint32_t inside, uint32_t outside, uint32_t flags) {
+        pidfd_id_extent extent{.first = inside, .lower_first = outside, .count = count};
+        pidfd_config_id_map arg{
+            .extents = reinterpret_cast<uintptr_t>(&extent),
+            .nr_extents = 1,
+            .type = type,
+            .flags = flags,
+            .reserved = 0,
+        };
+        if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_ID_MAP, arg) == -1)
+            throw SysError(
+                "mapping %s ids %d+%d of a new process to %d",
+                type == PIDFD_ID_MAP_UID ? "user" : "group",
+                inside,
+                count,
+                outside);
+    };
+    set(PIDFD_ID_MAP_UID, insideUid, outsideUid, 0);
+    set(PIDFD_ID_MAP_GID, insideGid, outsideGid, denySetgroups ? PIDFD_ID_MAP_DENY_SETGROUPS : 0);
+    return *this;
+}
+
+Embryo & Embryo::setCgroup(Descriptor cgroupFd)
+{
+    pidfd_config_cgroup arg{.fd = cgroupFd, .reserved = 0};
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_CGROUP, arg) == -1)
+        throw SysError("setting the cgroup of a new process");
     return *this;
 }
 

@@ -56,8 +56,10 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
 
     /**
      * Whether the sandboxed builder can be set up from the outside, as an
-     * embryonic process, rather than by itself in a forked child. Not yet
-     * with a user namespace, cgroups, a uid range, or recursive Nix.
+     * embryonic process, rather than by itself in a forked child. That takes
+     * privileges, to build the mount tree, which we have if there is a build
+     * user. A builder with a uid range is root in a container and may mount
+     * things, so it needs a mount namespace, which this does not give it.
      */
     bool canSandboxEmbryo();
 
@@ -78,6 +80,12 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
      * it its root in `sandboxTree`.
      */
     Embryo & confineEmbryo(Embryo & embryo) override;
+
+    /**
+     * Give the builder the sandbox user, which with a user namespace is
+     * mapped to the build user.
+     */
+    Embryo & setEmbryoUser(Embryo & embryo) override;
 
     /**
      * Set up the sandbox's /dev, and the files fixed-output derivations

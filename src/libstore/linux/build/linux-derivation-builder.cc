@@ -824,8 +824,7 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
 
 bool ChrootLinuxDerivationBuilder::canSandboxEmbryo()
 {
-    return embryosSupported() && !drv.isBuiltin() && !usingUserNamespace && buildUser && !cgroup
-           && !drvOptions.useUidRange(drv) && !drvOptions.getRequiredSystemFeatures(drv).count("recursive-nix");
+    return embryosSupported() && !drv.isBuiltin() && buildUser && !drvOptions.useUidRange(drv);
 }
 
 /* Mount a new instance of the filesystem `fsType`, configured with
@@ -909,12 +908,38 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
 {
     /* The namespaces enterChroot() and startChild() give a forked child. No
        mount namespace: the builder's root is in a tree that is in none. */
-    embryo.setNamespace(CLONE_NEWUSER, false)
-        .setNamespace(CLONE_NEWPID, true)
+    if (usingUserNamespace) {
+        /* Drop additional groups here because it can't be done
+           after creating the new user namespace. */
+        embryo.setIds(getuid(), getgid(), std::vector<gid_t>{})
+            .setNamespace(CLONE_NEWUSER, true)
+            /* Map the sandbox user to the build user. */
+            .setIdMaps(
+                sandboxUid(),
+                buildUser->getUID(),
+                sandboxGid(),
+                buildUser->getGID(),
+                /*count=*/1,
+                /*denySetgroups=*/true);
+    } else {
+        debug("note: not using a user namespace");
+        embryo.setNamespace(CLONE_NEWUSER, false);
+    }
+
+    /* Before the cgroup namespace, so that the builder sees its cgroup as
+       '/' in /proc/self/cgroup, rather than whatever it is in the parent. */
+    if (cgroup) {
+        AutoCloseFD cgroupFd = open(cgroup->c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (!cgroupFd)
+            throw SysError("opening cgroup %s", PathFmt(*cgroup));
+        embryo.setCgroup(cgroupFd.get());
+    }
+
+    embryo.setNamespace(CLONE_NEWPID, true)
         .setNamespace(CLONE_NEWIPC, true)
         .setNamespace(CLONE_NEWUTS, true)
         .setNamespace(CLONE_NEWNET, derivationType.isSandboxed())
-        .setNamespace(CLONE_NEWCGROUP, false)
+        .setNamespace(CLONE_NEWCGROUP, cgroup.has_value())
         .setNamespace(CLONE_NEWTIME, false);
 
     /* Set up the new UTS and network namespaces from a thread that enters
@@ -965,6 +990,13 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
         throw SysError("opening the build directory in the sandbox");
     AutoCloseFD buildDirFd = buildDir;
     return embryo.chroot(sandboxTree.get()).chdir(buildDirFd.get());
+}
+
+Embryo & ChrootLinuxDerivationBuilder::setEmbryoUser(Embryo & embryo)
+{
+    if (usingUserNamespace)
+        return embryo.setIds(sandboxUid(), sandboxGid());
+    return ChrootDerivationBuilder::setEmbryoUser(embryo);
 }
 
 void ChrootLinuxDerivationBuilder::prepareSandboxDev()
@@ -1282,6 +1314,20 @@ void ChrootLinuxDerivationBuilder::addDependencyImpl(const StorePath & path)
 {
     auto [source, targetRelPath] = ChrootDerivationBuilder::addDependencyPrep(path);
     assert(targetRelPath.is_relative()); /* The path is relative to the chroot. */
+
+    if (sandboxTree) {
+        /* The builder's root is in this tree, and in no mount namespace, so
+           we can add to it from here. */
+        doBind(
+            source,
+            sandboxTree.get(),
+            targetRelPath,
+            chrootRootDir,
+            /*optional=*/false,
+            /*readOnly=*/true,
+            /*noSuid=*/true);
+        return;
+    }
 
     /* Bind-mount the path into the sandbox. This requires
        entering its mount namespace, which is not possible
