@@ -26,9 +26,10 @@ enum : unsigned int {
     PIDFD_CONFIG_SET_IDS = 6,
     PIDFD_CONFIG_SET_RLIMIT = 7,
     PIDFD_CONFIG_SET_FLAGS = 8,
-    PIDFD_CONFIG_RUN = 9,
+    PIDFD_CONFIG_LOAD = 9,
     PIDFD_CONFIG_SET_SECCOMP = 10,
     PIDFD_CONFIG_SET_PERSONALITY = 11,
+    PIDFD_CONFIG_START = 12,
 };
 
 struct pidfd_config_fd
@@ -82,7 +83,7 @@ struct pidfd_config_flags
     uint32_t reserved;
 };
 
-struct pidfd_config_run
+struct pidfd_config_load
 {
     int32_t dirfd;
     uint32_t flags;
@@ -269,18 +270,20 @@ Pid Embryo::exec(
 {
     auto argv = stringsToCharPtrs(args);
     auto envp = stringsToCharPtrs(env);
-    pidfd_config_run arg{
+    pidfd_config_load arg{
         .dirfd = dirFd,
         .flags = static_cast<uint32_t>(flags),
         .path = reinterpret_cast<uintptr_t>(program.c_str()),
         .argv = reinterpret_cast<uintptr_t>(argv.data()),
         .envp = reinterpret_cast<uintptr_t>(envp.data()),
     };
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_LOAD, arg) == -1)
+        throw SysError("executing %s", PathFmt(program));
     /* The process is our child from here on, so its pid stays ours until we
        reap it. */
-    pid_t pid = pidfdConfig(pidfd.get(), PIDFD_CONFIG_RUN, arg);
+    pid_t pid = syscall(__NR_pidfd_config, pidfd.get(), PIDFD_CONFIG_START, nullptr, 0);
     if (pid == -1)
-        throw SysError("executing %s", PathFmt(program));
+        throw SysError("starting %s", PathFmt(program));
     return Pid(pid);
 }
 
