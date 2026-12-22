@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nix/store/builtins.hh"
 #include "nix/store/aws-creds.hh"
 #include "nix/store/build/derivation-builder.hh"
 #include "build/derivation-builder-impl.hh"
@@ -252,11 +253,32 @@ protected:
      * outside by configureEmbryo(), rather than as a forked copy of us that
      * sets itself up in runChild().
      *
-     * @return Whether it did. It does not for builtin builders, which are our
-     * own code rather than a program and so can only run in a forked copy of
-     * us, nor where embryos are not supported.
+     * Builtin builders are our own code rather than a program, so they do run
+     * in a forked copy of us; see startBuiltin().
+     *
+     * @return Whether it did. It does not where embryos are not supported.
      */
     bool startChildInEmbryo(Descriptor builderOut);
+
+    /**
+     * Start a builtin builder, in a forked copy of us.
+     */
+    void startBuiltin(Descriptor builderOut);
+
+    /**
+     * Fork the process that runs a builtin builder. If that can be done
+     * from within the sandbox this is where to do it.
+     */
+    virtual pid_t forkBuiltin(fun<void()> main);
+
+    /**
+     * Confine the process that runs a builtin builder, as far as
+     * forkBuiltin() did not. Called in that process.
+     */
+    virtual void confineBuiltin()
+    {
+        enterChroot();
+    }
 
     /**
      * Configure the embryonic builder process: what runChild() and
@@ -372,6 +394,23 @@ protected:
      * Run the builder's process.
      */
     void runChild(RunChildArgs args);
+
+    /**
+     * What a builtin builder needs to know. This reads files that the
+     * sandbox does not have.
+     */
+    BuiltinBuilderContext getBuiltinContext(RunChildArgs args);
+
+    /**
+     * Give a forked child file descriptors, limits and a umask that don't
+     * depend on ours.
+     */
+    void resetChild();
+
+    /**
+     * Run a builtin builder, in the forked child.
+     */
+    [[noreturn]] void runBuiltin(BuiltinBuilderContext & ctx);
 
     /**
      * Move the current process into the chroot, if any. Called early

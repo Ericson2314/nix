@@ -671,14 +671,29 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
     }
 }
 
+void ChrootLinuxDerivationBuilder::withoutSupplementaryGroups(fun<void()> drop)
+{
+    try {
+        drop();
+    } catch (SysError & e) {
+        if (e.errNo != EPERM)
+            throw;
+        if (store->getLocalSettings().requireDropSupplementaryGroups)
+            throw Error(
+                "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
+    }
+}
+
 void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
 {
     usingUserNamespace = userNamespacesSupported();
 
     /* Set the builder up from the outside, without forking, when we can. */
-    if (canSandboxEmbryo() && startChildInEmbryo(builderOut))
+    if (startChildInEmbryo(builderOut))
         return;
 
+    /* This kernel does not have embryonic processes, so the builder has to set
+       itself up, in a forked child. */
     RunChildArgs args{
 #if NIX_WITH_AWS_AUTH
         .awsCredentials = preResolveAwsCredentials(),
@@ -737,13 +752,10 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
         try {
             /* Drop additional groups here because we can't do it
                after we've created the new user namespace. */
-            if (setgroups(0, 0) == -1) {
-                if (errno != EPERM)
+            withoutSupplementaryGroups([] {
+                if (setgroups(0, 0) == -1)
                     throw SysError("setgroups failed");
-                if (store->getLocalSettings().requireDropSupplementaryGroups)
-                    throw Error(
-                        "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
-            }
+            });
 
             ProcessOptions options;
             options.cloneFlags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_PARENT | SIGCHLD;
@@ -839,18 +851,43 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
     userNamespaceSyncDone = true;
 }
 
-bool ChrootLinuxDerivationBuilder::canSandboxEmbryo()
+bool ChrootLinuxDerivationBuilder::needsMountNamespace()
 {
-    if (!embryosSupported() || drv.isBuiltin() || drvOptions.useUidRange(drv))
-        return false;
-    /* Dependencies are added to the tree that the namespace would be a copy
-       of. */
-    return !(wantsMountNamespace() && drvOptions.getRequiredSystemFeatures(drv).count("recursive-nix"));
+    return drvOptions.getRequiredSystemFeatures(drv).count("mount-namespace")
+           /* It is root in a container, and may mount things. */
+           || drvOptions.useUidRange(drv)
+           /* It is forked by a thread of ours that is in the sandbox. Without
+              privileges we can only have it enter a mount namespace. */
+           || drv.isBuiltin();
 }
 
-bool ChrootLinuxDerivationBuilder::wantsMountNamespace()
+/* Run `f` in a thread of its own, so that it can enter namespaces without
+   the rest of the process. If we are not root that takes `no_new_privs`,
+   which also is per thread. */
+static void inNamespaceThread(fun<void()> f)
 {
-    return drvOptions.getRequiredSystemFeatures(drv).count("mount-namespace");
+    std::exception_ptr error;
+    std::thread([&] {
+        try {
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
+                throw SysError("setting no_new_privs for a thread");
+            /* Entering a mount namespace changes the root and the working
+               directory. */
+            if (unshare(CLONE_FS) == -1)
+                throw SysError("unsharing the working directory of a thread");
+            f();
+        } catch (...) {
+            error = std::current_exception();
+        }
+    }).join();
+    if (error)
+        std::rethrow_exception(error);
+}
+
+static void enterNamespace(Descriptor ns, int type, std::string_view what)
+{
+    if (setns(ns, type) == -1)
+        throw SysError("entering the sandbox's %s namespace", what);
 }
 
 /* Mount a new instance of the filesystem `fsType`, configured with
@@ -884,7 +921,7 @@ static void graftNewFs(
         throw SysError("mounting a %s filesystem at %s in the sandbox", fsType, PathFmt(target));
 }
 
-void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs)
+void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs, Descriptor netNs)
 {
     /* This is what enterChroot() builds in a private mount namespace before
        pivoting into it, built instead as a tree of mounts that is in no mount
@@ -919,6 +956,18 @@ void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs)
     createDirs(chrootRootDir / "proc");
     graftNewFs(sandboxUserNamespace.get(), sandboxTree.get(), "proc", "proc", {}, std::pair<std::string, Descriptor>{"pidns", pidNs});
 
+    /* A new sysfs on /sys. It is for the network namespace of whoever makes
+       it. */
+    if (buildUser && buildUser->getUIDCount() != 1) {
+        if (netNs == INVALID_DESCRIPTOR)
+            throw Error("cannot mount /sys in a sandbox that is in our network namespace");
+        createDirs(chrootRootDir / "sys");
+        inNamespaceThread([&] {
+            enterNamespace(netNs, CLONE_NEWNET, "network");
+            graftNewFs(sandboxUserNamespace.get(), sandboxTree.get(), "sys", "sysfs", {});
+        });
+    }
+
     /* A new tmpfs on /dev/shm, so that whatever the builder puts there is
        cleaned up automatically. */
     if (pathExists("/dev/shm"))
@@ -932,25 +981,20 @@ void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs)
     }
 
     /* Make /etc unwritable */
-    chmod(chrootRootDir / "etc", 0555);
+    if (!drvOptions.useUidRange(drv))
+        chmod(chrootRootDir / "etc", 0555);
 }
 
 Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
 {
-    /* The namespaces enterChroot() and startChild() give a forked child. No
-       mount namespace: the builder's root is in a tree that is in none. */
+    /* The namespaces enterChroot() and startChild() give a forked child.
+       Except that, by default, there is no mount namespace: the builder's
+       root is in a tree that is in none. */
     if (usingUserNamespace) {
         /* Drop additional groups here because it can't be done
            after creating the new user namespace. */
-        try {
-            embryo.setIds(getuid(), getgid(), std::vector<gid_t>{});
-        } catch (SysError & e) {
-            if (e.errNo != EPERM)
-                throw;
-            if (store->getLocalSettings().requireDropSupplementaryGroups)
-                throw Error(
-                    "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
-        }
+        withoutSupplementaryGroups([&] { embryo.setIds(getuid(), getgid(), std::vector<gid_t>{}); });
+        uint32_t nrIds = buildUser ? buildUser->getUIDCount() : 1;
         embryo
             .setNamespace(CLONE_NEWUSER, true)
             /* Map the sandbox user to the build user, or to the calling user
@@ -960,8 +1004,8 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
                 buildUser ? buildUser->getUID() : getuid(),
                 sandboxGid(),
                 buildUser ? buildUser->getGID() : getgid(),
-                /*count=*/1,
-                /*denySetgroups=*/true);
+                nrIds,
+                /*denySetgroups=*/nrIds == 1);
         /* We own that user namespace, so we are privileged over it and what
            belongs to it even if we are not root. */
         sandboxUserNamespace = embryo.namespaceFd(CLONE_NEWUSER);
@@ -991,90 +1035,124 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
 
     /* Set up the new UTS and network namespaces from a thread that enters
        them, rather than from the builder itself. Only that thread enters
-       them, and it exits when done. If we are not root, entering them takes
-       `no_new_privs`, which also is per thread. */
+       them, and it exits when done. */
     auto utsNs = embryo.namespaceFd(CLONE_NEWUTS);
     auto netNs = derivationType.isSandboxed() ? embryo.namespaceFd(CLONE_NEWNET) : AutoCloseFD{};
-    std::exception_ptr error;
-    std::thread([&] {
-        try {
-            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
-                throw SysError("setting no_new_privs for a thread");
-            if (setns(utsNs.get(), CLONE_NEWUTS) == -1)
-                throw SysError("entering the sandbox's UTS namespace");
-            /* Set the hostname etc. to fixed values. */
-            char hostname[] = "localhost";
-            if (sethostname(hostname, sizeof(hostname)) == -1)
-                throw SysError("cannot set host name");
-            char domainname[] = "(none)"; // kernel default
-            if (setdomainname(domainname, sizeof(domainname)) == -1)
-                throw SysError("cannot set domain name");
+    inNamespaceThread([&] {
+        enterNamespace(utsNs.get(), CLONE_NEWUTS, "UTS");
+        /* Set the hostname etc. to fixed values. */
+        char hostname[] = "localhost";
+        if (sethostname(hostname, sizeof(hostname)) == -1)
+            throw SysError("cannot set host name");
+        char domainname[] = "(none)"; // kernel default
+        if (setdomainname(domainname, sizeof(domainname)) == -1)
+            throw SysError("cannot set domain name");
 
-            if (netNs) {
-                if (setns(netNs.get(), CLONE_NEWNET) == -1)
-                    throw SysError("entering the sandbox's network namespace");
-                /* Initialise the loopback interface. */
-                AutoCloseFD fd(socket(PF_INET, SOCK_DGRAM, IPPROTO_IP));
-                if (!fd)
-                    throw SysError("cannot open IP socket");
-                using namespace std::string_view_literals;
-                struct ifreq ifr = {};
-                std::ranges::copy("lo"sv, ifr.ifr_name);
-                ifr.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
-                if (ioctl(fd.get(), SIOCSIFFLAGS, &ifr) == -1)
-                    throw SysError("cannot set loopback interface flags");
-            }
-        } catch (...) {
-            error = std::current_exception();
+        if (netNs) {
+            enterNamespace(netNs.get(), CLONE_NEWNET, "network");
+            /* Initialise the loopback interface. */
+            AutoCloseFD fd(socket(PF_INET, SOCK_DGRAM, IPPROTO_IP));
+            if (!fd)
+                throw SysError("cannot open IP socket");
+            using namespace std::string_view_literals;
+            struct ifreq ifr = {};
+            std::ranges::copy("lo"sv, ifr.ifr_name);
+            ifr.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+            if (ioctl(fd.get(), SIOCSIFFLAGS, &ifr) == -1)
+                throw SysError("cannot set loopback interface flags");
         }
-    }).join();
-    if (error)
-        std::rethrow_exception(error);
+    });
 
     writeSandboxUsers();
-    makeSandboxTree(embryo.namespaceFd(CLONE_NEWPID).get());
+    makeSandboxTree(embryo.namespaceFd(CLONE_NEWPID).get(), netNs.get());
 
-    if (wantsMountNamespace()) {
-        /* Make the tree a mount namespace, and give the builder that. */
-        AutoCloseFD mountNs =
-            openTree(
-                sandboxTree.get(),
-                "",
-                OPEN_TREE_NAMESPACE | AT_RECURSIVE | AT_EMPTY_PATH | OPEN_TREE_CLOEXEC,
-                sandboxUserNamespace.get());
-        if (!mountNs)
+    AutoCloseFD buildDirFd;
+    if (needsMountNamespace()) {
+        /* The namespace gets a copy of the tree. What addDependency() mounts in
+           the tree later has to appear there as well. */
+        ::mount_attr attrs{.propagation = MS_SHARED};
+        if (::mount_setattr(sandboxTree.get(), "", AT_EMPTY_PATH, &attrs, sizeof(attrs)) == -1)
+            throw SysError("making the sandbox's mount tree shared");
+
+        sandboxMountNamespace = openTree(
+            sandboxTree.get(),
+            "",
+            OPEN_TREE_NAMESPACE | AT_RECURSIVE | AT_EMPTY_PATH | OPEN_TREE_CLOEXEC,
+            sandboxUserNamespace.get());
+        if (!sandboxMountNamespace)
             throw SysError("making a mount namespace of the sandbox");
-        embryo.joinNamespace(CLONE_NEWNS, mountNs.get());
+        embryo.joinNamespace(CLONE_NEWNS, sandboxMountNamespace.get());
 
         /* The build directory is in there, so only a thread that enters it
            can open it. */
-        AutoCloseFD buildDirFd;
-        std::thread([&] {
-            try {
-                if (unshare(CLONE_FS) == -1)
-                    throw SysError("unsharing the working directory of a thread");
-                if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
-                    throw SysError("setting no_new_privs for a thread");
-                if (setns(mountNs.get(), CLONE_NEWNS) == -1)
-                    throw SysError("entering the sandbox's mount namespace");
-                buildDirFd = open(tmpDirInSandbox().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-                if (!buildDirFd)
-                    throw SysError("opening the build directory in the sandbox");
-            } catch (...) {
-                error = std::current_exception();
-            }
-        }).join();
-        if (error)
-            std::rethrow_exception(error);
-        return embryo.chdir(buildDirFd.get());
+        inNamespaceThread([&] {
+            enterNamespace(sandboxMountNamespace.get(), CLONE_NEWNS, "mount");
+            buildDirFd = open(tmpDirInSandbox().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (!buildDirFd)
+                throw SysError("opening the build directory in the sandbox");
+        });
+    } else {
+        /* The build directory, as the builder sees it. */
+        buildDirFd =
+            openat(sandboxTree.get(), tmpDirInSandbox().relative_path().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (!buildDirFd)
+            throw SysError("opening the build directory in the sandbox");
+        embryo.chroot(sandboxTree.get());
+    }
+    return embryo.chdir(buildDirFd.get());
+}
+
+pid_t ChrootLinuxDerivationBuilder::forkBuiltin(fun<void()> main)
+{
+    /* The sandbox is the same as for an embryonic process, which here only
+       serves to create it. A thread enters it, except for the user namespace,
+       which only a process with a single thread can. The process it forks then
+       already is in there. */
+    linux::Embryo embryo;
+    confineEmbryo(embryo);
+
+    if (cgroup) {
+        cgroupProcs = open((*cgroup / "cgroup.procs").c_str(), O_WRONLY | O_CLOEXEC);
+        if (!cgroupProcs)
+            throw SysError("opening cgroup %s", PathFmt(*cgroup));
     }
 
-    /* The build directory, as the builder sees it. */
-    auto buildDir = openat(sandboxTree.get(), tmpDirInSandbox().relative_path().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-    if (buildDir == -1)
-        throw SysError("opening the build directory in the sandbox");
-    AutoCloseFD buildDirFd = buildDir;
-    return embryo.chroot(sandboxTree.get()).chdir(buildDirFd.get());
+    pid_t child = -1;
+    inNamespaceThread([&] {
+        enterNamespace(embryo.namespaceFd(CLONE_NEWUTS).get(), CLONE_NEWUTS, "UTS");
+        enterNamespace(embryo.namespaceFd(CLONE_NEWIPC).get(), CLONE_NEWIPC, "IPC");
+        if (derivationType.isSandboxed())
+            enterNamespace(embryo.namespaceFd(CLONE_NEWNET).get(), CLONE_NEWNET, "network");
+        if (cgroup)
+            enterNamespace(embryo.namespaceFd(CLONE_NEWCGROUP).get(), CLONE_NEWCGROUP, "cgroup");
+        /* This is for the children of the thread. */
+        enterNamespace(embryo.namespaceFd(CLONE_NEWPID).get(), CLONE_NEWPID, "PID");
+        enterNamespace(sandboxMountNamespace.get(), CLONE_NEWNS, "mount");
+        if (chdir(tmpDirInSandbox().c_str()) == -1)
+            throw SysError("changing into %1%", PathFmt(tmpDirInSandbox()));
+
+        /* It would be killed when this thread exits, rather than the process. */
+        child = startProcess(std::move(main), {.dieWithParent = false});
+    });
+    cgroupProcs = -1;
+    return child;
+}
+
+void ChrootLinuxDerivationBuilder::confineBuiltin()
+{
+    if (cgroupProcs)
+        writeFull(cgroupProcs.get(), "0");
+
+    if (usingUserNamespace) {
+        /* This can't be done after entering the user namespace. */
+        withoutSupplementaryGroups([] {
+            if (setgroups(0, 0) == -1)
+                throw SysError("setgroups failed");
+        });
+        enterNamespace(sandboxUserNamespace.get(), CLONE_NEWUSER, "user");
+    }
+
+    LinuxDerivationBuilder::enterChroot();
 }
 
 Embryo & ChrootLinuxDerivationBuilder::setEmbryoUser(Embryo & embryo)

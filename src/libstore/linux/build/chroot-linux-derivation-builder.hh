@@ -55,31 +55,39 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
     void enterChroot() override;
 
     /**
-     * Whether the sandboxed builder can be set up from the outside, as an
-     * embryonic process, rather than by itself in a forked child. That takes
-     * privileges, to build the mount tree, which we have if there is a build
-     * user. A builder with a uid range is root in a container and may mount
-     * things, so it needs a mount namespace, which this does not give it.
+     * Whether the builder is to be in a mount namespace. If not, its root is
+     * in a mount tree that is in none.
      */
-    bool canSandboxEmbryo();
+    bool needsMountNamespace();
 
     /**
-     * Whether the derivation asks for a mount namespace, with the
-     * `mount-namespace` system feature.
+     * Do something that drops our supplementary groups. If that is not
+     * permitted, that is an error only if the settings say so.
      */
-    bool wantsMountNamespace();
+    void withoutSupplementaryGroups(fun<void()> drop);
+
+    /**
+     * Where a builtin builder's process moves itself into the cgroup, if any.
+     * The sandbox does not have that file.
+     */
+    AutoCloseFD cgroupProcs;
+
+    pid_t forkBuiltin(fun<void()> main) override;
+
+    void confineBuiltin() override;
 
     /**
      * The sandbox's mount tree, built from the outside by
-     * makeSandboxTree() as a detached tree: the embryonic builder gets its
-     * root there, and is in no mount namespace at all.
+     * makeSandboxTree() as a detached tree. The builder gets its root there,
+     * or in a mount namespace made from it.
      */
     AutoCloseFD sandboxTree;
 
     /**
-     * Build `sandboxTree`, with a /proc for the PID namespace `pidNs`.
+     * Build `sandboxTree`, with a /proc for the PID namespace `pidNs`, and,
+     * if it needs one, a /sys for the network namespace `netNs`.
      */
-    void makeSandboxTree(Descriptor pidNs);
+    void makeSandboxTree(Descriptor pidNs, Descriptor netNs);
 
     /**
      * Choose the embryonic builder's namespaces and set them up, and give

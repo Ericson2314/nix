@@ -838,6 +838,73 @@ void UnixDerivationBuilderImpl::writeBuilderFile(const OsFilename & name, std::s
     chownToBuilder(fd.get(), path);
 }
 
+BuiltinBuilderContext UnixDerivationBuilderImpl::getBuiltinContext(RunChildArgs args)
+{
+    /* Make the contents of netrc and the CA certificate bundle
+       available to builtin:fetchurl (which may run under a
+       different uid and/or in a sandbox). */
+    BuiltinBuilderContext ctx{
+        .drv = drv,
+        .hashedMirrors = settings.getLocalSettings().hashedMirrors,
+        .tmpDirInSandbox = tmpDirInSandbox(),
+#if NIX_WITH_AWS_AUTH
+        .awsCredentials = args.awsCredentials,
+#endif
+    };
+
+    if (drv.isBuiltin() && drv.builder == "builtin:fetchurl") {
+        try {
+            ctx.netrcData = readFile(fileTransferSettings.netrcFile.get());
+        } catch (SystemError &) {
+        }
+
+        if (auto & caFile = fileTransferSettings.caFile.get())
+            try {
+                ctx.caFileData = readFile(*caFile);
+            } catch (SystemError &) {
+            }
+    }
+
+    return ctx;
+}
+
+void UnixDerivationBuilderImpl::resetChild()
+{
+    /* Close all other file descriptors. */
+    unix::closeExtraFDs();
+
+    /* Disable core dumps by default. */
+    struct rlimit limit = {0, RLIM_INFINITY};
+    setrlimit(RLIMIT_CORE, &limit);
+
+    /* Make sure the builder inherits a predictable umask. It must not be group-writable, since registerOutputs
+     * rejects those as defense-in-depth. */
+    umask(0022);
+
+    // FIXME: set other limits to deterministic values?
+}
+
+void UnixDerivationBuilderImpl::runBuiltin(BuiltinBuilderContext & ctx)
+{
+    try {
+        logger = makeJSONLogger(getStandardError()).release();
+
+        for (auto & e : drv.outputs)
+            ctx.outputs.insert_or_assign(e.first, store->printStorePath(scratchOutputs.at(e.first)));
+
+        std::string builtinName = drv.builder.substr(8);
+        assert(RegisterBuiltinBuilder::builtinBuilders);
+        if (auto builtin = get(RegisterBuiltinBuilder::builtinBuilders(), builtinName))
+            (*builtin)(ctx);
+        else
+            throw Error("unsupported builtin builder '%1%'", builtinName);
+        _exit(0);
+    } catch (std::exception & e) {
+        writeFull(STDERR_FILENO, e.what() + std::string("\n"));
+        _exit(1);
+    }
+}
+
 void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
 {
     /* Warning: in the child we should absolutely not make any SQLite
@@ -849,48 +916,14 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
 
         commonChildInit();
 
-        /* Make the contents of netrc and the CA certificate bundle
-           available to builtin:fetchurl (which may run under a
-           different uid and/or in a sandbox). */
-        BuiltinBuilderContext ctx{
-            .drv = drv,
-            .hashedMirrors = settings.getLocalSettings().hashedMirrors,
-            .tmpDirInSandbox = tmpDirInSandbox(),
-#if NIX_WITH_AWS_AUTH
-            .awsCredentials = args.awsCredentials,
-#endif
-        };
-
-        if (drv.isBuiltin() && drv.builder == "builtin:fetchurl") {
-            try {
-                ctx.netrcData = readFile(fileTransferSettings.netrcFile.get());
-            } catch (SystemError &) {
-            }
-
-            if (auto & caFile = fileTransferSettings.caFile.get())
-                try {
-                    ctx.caFileData = readFile(*caFile);
-                } catch (SystemError &) {
-                }
-        }
+        auto ctx = getBuiltinContext(std::move(args));
 
         enterChroot();
 
         if (chdir(tmpDirInSandbox().c_str()) == -1)
             throw SysError("changing into %1%", PathFmt(tmpDir));
 
-        /* Close all other file descriptors. */
-        unix::closeExtraFDs();
-
-        /* Disable core dumps by default. */
-        struct rlimit limit = {0, RLIM_INFINITY};
-        setrlimit(RLIMIT_CORE, &limit);
-
-        /* Make sure the builder inherits a predictable umask. It must not be group-writable, since registerOutputs
-         * rejects those as defense-in-depth. */
-        umask(0022);
-
-        // FIXME: set other limits to deterministic values?
+        resetChild();
 
         setUser();
 
@@ -900,25 +933,8 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
         sendException = false;
 
         /* If this is a builtin builder, call it now. This should not return. */
-        if (drv.isBuiltin()) {
-            try {
-                logger = makeJSONLogger(getStandardError()).release();
-
-                for (auto & e : drv.outputs)
-                    ctx.outputs.insert_or_assign(e.first, store->printStorePath(scratchOutputs.at(e.first)));
-
-                std::string builtinName = drv.builder.substr(8);
-                assert(RegisterBuiltinBuilder::builtinBuilders);
-                if (auto builtin = get(RegisterBuiltinBuilder::builtinBuilders(), builtinName))
-                    (*builtin)(ctx);
-                else
-                    throw Error("unsupported builtin builder '%1%'", builtinName);
-                _exit(0);
-            } catch (std::exception & e) {
-                writeFull(STDERR_FILENO, e.what() + std::string("\n"));
-                _exit(1);
-            }
-        }
+        if (drv.isBuiltin())
+            runBuiltin(ctx);
 
         /* It's not a builtin builder, so execute the program. */
 
@@ -1147,10 +1163,13 @@ std::unique_ptr<DerivationBuilder, DerivationBuilderDeleter> makeDerivationBuild
 #if NIX_HAVE_EMBRYO
 bool UnixDerivationBuilderImpl::startChildInEmbryo(Descriptor builderOut)
 {
-    /* A builtin builder is our own code rather than a program, so it can
-       only run in a forked copy of us, which sets itself up in runChild(). */
-    if (drv.isBuiltin() || !embryosSupported())
+    if (!embryosSupported())
         return false;
+
+    if (drv.isBuiltin()) {
+        startBuiltin(builderOut);
+        return true;
+    }
 
     printMsg(lvlTalkative, "setting up the builder from the outside, as an embryonic process");
 
@@ -1162,6 +1181,43 @@ bool UnixDerivationBuilderImpl::startChildInEmbryo(Descriptor builderOut)
     pid = std::move(embryo).exec(drv.builder, getBuilderArgs(), getBuilderEnv());
     childSetsUp = false;
     return true;
+}
+
+void UnixDerivationBuilderImpl::startBuiltin(Descriptor builderOut)
+{
+    RunChildArgs args{
+#if NIX_WITH_AWS_AUTH
+        .awsCredentials = preResolveAwsCredentials(),
+#endif
+    };
+
+    auto ctx = getBuiltinContext(std::move(args));
+    auto slave = openSlaveFd(builderOut);
+
+    /* A builtin builder is our own code rather than a program, so it runs in
+       a forked copy of us. What we can set up from the outside we do. For the
+       rest there is nothing to report back specially: if it fails, that is
+       written to the log and the build fails, as if the builder did it. */
+    pid = forkBuiltin([this, &ctx, &slave]() {
+        try {
+            if (dup2(slave.get(), STDERR_FILENO) == -1)
+                throw SysError("cannot pipe standard error into log file");
+            commonChildInit();
+            confineBuiltin();
+            resetChild();
+            setUser();
+        } catch (std::exception & e) {
+            writeFull(STDERR_FILENO, fmt("while setting up the build environment: %s\n", e.what()));
+            _exit(1);
+        }
+        runBuiltin(ctx);
+    });
+    childSetsUp = false;
+}
+
+pid_t UnixDerivationBuilderImpl::forkBuiltin(fun<void()> main)
+{
+    return startProcess(std::move(main));
 }
 
 Embryo & UnixDerivationBuilderImpl::configureEmbryo(Embryo & embryo, Descriptor builderOut)
