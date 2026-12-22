@@ -7,8 +7,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* The process builder interface, which libc does not know about yet. These
-   mirror `<linux/pidfd.h>` of a kernel with process builders. */
+/* The interface for embryonic processes, which libc does not know about yet.
+   These mirror `<linux/pidfd.h>` of a kernel with them. */
 namespace {
 
 #ifndef __NR_pidfd_config
@@ -117,7 +117,7 @@ namespace nix::linux {
 bool Embryo::supported()
 {
     static const bool result = [] {
-        /* Kernels without process builders reject the unknown flag. */
+        /* Kernels without embryonic processes reject the unknown flag. */
         AutoCloseFD fd = syscall(SYS_pidfd_open, 0, PIDFD_EMPTY);
         return bool(fd);
     }();
@@ -126,9 +126,9 @@ bool Embryo::supported()
 
 Embryo::Embryo()
 {
-    builder = syscall(SYS_pidfd_open, 0, PIDFD_EMPTY);
-    if (!builder)
-        throw SysError("creating a process builder");
+    pidfd = syscall(SYS_pidfd_open, 0, PIDFD_EMPTY);
+    if (!pidfd)
+        throw SysError("creating an embryonic process");
 }
 
 Embryo & Embryo::setFd(Descriptor remoteFd, Descriptor localFd, bool closeOnExec)
@@ -139,7 +139,7 @@ Embryo & Embryo::setFd(Descriptor remoteFd, Descriptor localFd, bool closeOnExec
         .flags = closeOnExec ? static_cast<uint32_t>(O_CLOEXEC) : 0,
         .reserved = 0,
     };
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_FD, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_FD, arg) == -1)
         throw SysError("installing file descriptor %d as %d in a new process", localFd, remoteFd);
     return *this;
 }
@@ -147,7 +147,7 @@ Embryo & Embryo::setFd(Descriptor remoteFd, Descriptor localFd, bool closeOnExec
 Embryo & Embryo::chdir(Descriptor dirFd)
 {
     pidfd_config_dir arg{.dirfd = dirFd, .reserved = 0};
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_CWD, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_CWD, arg) == -1)
         throw SysError("setting the working directory of a new process");
     return *this;
 }
@@ -155,7 +155,7 @@ Embryo & Embryo::chdir(Descriptor dirFd)
 Embryo & Embryo::chroot(Descriptor dirFd)
 {
     pidfd_config_dir arg{.dirfd = dirFd, .reserved = 0};
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_ROOT, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_ROOT, arg) == -1)
         throw SysError("setting the root directory of a new process");
     return *this;
 }
@@ -163,7 +163,7 @@ Embryo & Embryo::chroot(Descriptor dirFd)
 Embryo & Embryo::setsid()
 {
     pidfd_config_flags arg{.flags = PIDFD_FLAG_SETSID, .reserved = 0};
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_FLAGS, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_FLAGS, arg) == -1)
         throw SysError("creating a new session for a new process");
     return *this;
 }
@@ -181,7 +181,7 @@ Embryo & Embryo::setIds(uid_t uid, gid_t gid, std::optional<std::vector<gid_t>> 
     std::vector<gid_t> none(1);
     if (groups && groups->empty())
         arg.groups = reinterpret_cast<uintptr_t>(none.data());
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_IDS, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_IDS, arg) == -1)
         throw SysError("setting the credentials of a new process to %d:%d", uid, gid);
     return *this;
 }
@@ -194,7 +194,7 @@ Embryo & Embryo::setRlimit(int resource, const struct rlimit & limit)
         .rlim_cur = limit.rlim_cur,
         .rlim_max = limit.rlim_max,
     };
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_RLIMIT, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_RLIMIT, arg) == -1)
         throw SysError("setting resource limit %d of a new process", resource);
     return *this;
 }
@@ -202,7 +202,7 @@ Embryo & Embryo::setRlimit(int resource, const struct rlimit & limit)
 Embryo & Embryo::noNewPrivs()
 {
     pidfd_config_flags arg{.flags = PIDFD_FLAG_NO_NEW_PRIVS, .reserved = 0};
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_FLAGS, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_FLAGS, arg) == -1)
         throw SysError("setting no_new_privs for a new process");
     return *this;
 }
@@ -210,7 +210,7 @@ Embryo & Embryo::noNewPrivs()
 Embryo & Embryo::dieWithParent()
 {
     pidfd_config_flags arg{.flags = PIDFD_FLAG_DIE_WITH_PARENT, .reserved = 0};
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_FLAGS, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_FLAGS, arg) == -1)
         throw SysError("making a new process die with its parent");
     return *this;
 }
@@ -222,7 +222,7 @@ Embryo & Embryo::setNamespace(int type, bool newNamespace)
         .mode = newNamespace ? PIDFD_NS_NEW : PIDFD_NS_SHARE,
         .reserved = 0,
     };
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_NS, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_NS, arg) == -1)
         throw SysError("choosing namespace 0x%x of a new process", type);
     return *this;
 }
@@ -238,7 +238,7 @@ Embryo & Embryo::shareNamespaces(int types)
 AutoCloseFD Embryo::namespaceFd(int type)
 {
     pidfd_config_ns arg{.type = static_cast<uint64_t>(type), .mode = 0, .reserved = 0};
-    AutoCloseFD fd = pidfdConfig(builder.get(), PIDFD_CONFIG_GET_NS_FD, arg);
+    AutoCloseFD fd = pidfdConfig(pidfd.get(), PIDFD_CONFIG_GET_NS_FD, arg);
     if (!fd)
         throw SysError("opening namespace 0x%x of a new process", type);
     return fd;
@@ -251,7 +251,7 @@ Embryo & Embryo::setSeccomp(const struct sock_fprog & filter)
         .flags = 0,
         .reserved = 0,
     };
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_SECCOMP, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_SECCOMP, arg) == -1)
         throw SysError("installing a seccomp filter for a new process");
     return *this;
 }
@@ -259,7 +259,7 @@ Embryo & Embryo::setSeccomp(const struct sock_fprog & filter)
 Embryo & Embryo::setPersonality(unsigned long persona)
 {
     pidfd_config_personality arg{.persona = static_cast<uint32_t>(persona), .reserved = 0};
-    if (pidfdConfig(builder.get(), PIDFD_CONFIG_SET_PERSONALITY, arg) == -1)
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_PERSONALITY, arg) == -1)
         throw SysError("setting the personality of a new process");
     return *this;
 }
@@ -276,9 +276,9 @@ Pid Embryo::exec(
         .argv = reinterpret_cast<uintptr_t>(argv.data()),
         .envp = reinterpret_cast<uintptr_t>(envp.data()),
     };
-    /* The builder is now the process's pidfd. The process is our child,
-       so its pid stays ours until we reap it. */
-    pid_t pid = pidfdConfig(builder.get(), PIDFD_CONFIG_RUN, arg);
+    /* The process is our child from here on, so its pid stays ours until we
+       reap it. */
+    pid_t pid = pidfdConfig(pidfd.get(), PIDFD_CONFIG_RUN, arg);
     if (pid == -1)
         throw SysError("executing %s", PathFmt(program));
     return Pid(pid);

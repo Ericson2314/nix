@@ -16,20 +16,20 @@
 namespace nix::linux {
 
 /**
- * A process that does not exist yet, built with a pidfd process builder
- * (`pidfd_open(0, PIDFD_EMPTY)` and `pidfd_config()`): the Linux
+ * A process that does not run yet, created with `pidfd_open(0, PIDFD_EMPTY)`
+ * and set up from the outside with `pidfd_config()`: the Linux
  * counterpart of FreeBSD's embryonic processes. Everything it needs is
  * installed from the outside, so unlike with `startProcess()` none of our
  * code ever runs in the child, and every setup error is reported to the
  * caller directly, as an exception.
  *
- * A builder starts with no file descriptors, its root and working directory
+ * An embryo starts with no file descriptors, its root and working directory
  * on failfs (where every lookup fails), in no mount namespace, with our
  * credentials, and every other namespace unchosen: each must be chosen with
  * `setNamespace()` before `exec()`. Signals all start with their default
  * disposition and unblocked, and the umask is 022.
  *
- * Setters act on the builder at once, as if the new process did each thing
+ * Setters act on the process at once, as if the new process did each thing
  * to itself in that order, and return the `Embryo`, so calls can be
  * chained; nothing runs until the separate final step, `exec()`.
  *
@@ -38,7 +38,10 @@ namespace nix::linux {
  */
 class Embryo
 {
-    AutoCloseFD builder;
+    /**
+     * The process's pidfd.
+     */
+    AutoCloseFD pidfd;
 
 public:
     /**
@@ -47,7 +50,7 @@ public:
     static constexpr Descriptor ownDirectory = AT_FDCWD;
 
     /**
-     * Whether the running kernel supports process builders.
+     * Whether the running kernel supports embryonic processes.
      */
     static bool supported();
 
@@ -127,12 +130,13 @@ public:
     Embryo & setPersonality(unsigned long persona);
 
     /**
-     * Create the process and run the program `program` in it, as
-     * `execveat(dirFd, program, ...)` there: `program` is resolved against
-     * the root and working directory it has been given, and `dirFd` is one of
-     * its descriptors.
+     * Start the process with the program `program`, as
+     * `execveat(dirFd, program, ...)`: `program` is resolved against the root
+     * and working directory the process has been given, while `dirFd` is one
+     * of our descriptors.
      *
-     * If the program cannot be run, the process exits with status 127.
+     * @throws SysError if the program does not exist or cannot be run. No
+     * process has run then.
      */
     Pid exec(
         const std::filesystem::path & program,
