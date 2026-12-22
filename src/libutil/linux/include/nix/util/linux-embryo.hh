@@ -110,6 +110,13 @@ public:
     Embryo & setNamespace(int type, bool newNamespace);
 
     /**
+     * Have the process join the namespace of type `type` that `nsFd` refers
+     * to, as `setns(2)`. With a mount namespace, its root becomes the
+     * process's root and working directory.
+     */
+    Embryo & joinNamespace(int type, Descriptor nsFd);
+
+    /**
      * Choose ours for every namespace type in `types` (`CLONE_NEW*` flags).
      */
     Embryo & shareNamespaces(int types);

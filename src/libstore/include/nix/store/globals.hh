@@ -330,6 +330,14 @@ public:
 
             Included on Linux if `/dev/kvm` is accessible.
 
+          - `mount-namespace`
+
+            On Linux, sandboxed builders may be in no mount namespace at all: they see the files in the sandbox, but `/proc/self/mounts` is empty, and they cannot create user namespaces.
+            Derivations that require this feature get a mount namespace.
+            This is for builds that sandbox something themselves, for example with `unshare` or `bubblewrap`, or that look at the mount table.
+
+            Always included on Linux.
+
           - `nixos-test`, `benchmark`, `big-parallel`
 
             These historical pseudo-features are always enabled for backwards compatibility, as they are used in Nixpkgs to route Hydra builds to specific machines.

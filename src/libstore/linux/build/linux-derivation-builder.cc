@@ -104,6 +104,10 @@ static int mount_setattr(int dirfd, const char * path, unsigned int flags, struc
 
 #endif
 
+#ifndef OPEN_TREE_NAMESPACE
+#  define OPEN_TREE_NAMESPACE (1 << 1)
+#endif
+
 namespace nix {
 
 #if HAVE_SECCOMP
@@ -824,7 +828,16 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
 
 bool ChrootLinuxDerivationBuilder::canSandboxEmbryo()
 {
-    return embryosSupported() && !drv.isBuiltin() && buildUser && !drvOptions.useUidRange(drv);
+    if (!embryosSupported() || drv.isBuiltin() || !buildUser || drvOptions.useUidRange(drv))
+        return false;
+    /* Dependencies are added to the tree that the namespace would be a copy
+       of. */
+    return !(wantsMountNamespace() && drvOptions.getRequiredSystemFeatures(drv).count("recursive-nix"));
+}
+
+bool ChrootLinuxDerivationBuilder::wantsMountNamespace()
+{
+    return drvOptions.getRequiredSystemFeatures(drv).count("mount-namespace");
 }
 
 /* Mount a new instance of the filesystem `fsType`, configured with
@@ -983,6 +996,35 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
 
     writeSandboxUsers();
     makeSandboxTree(embryo.namespaceFd(CLONE_NEWPID).get());
+
+    if (wantsMountNamespace()) {
+        /* Make the tree a mount namespace, and give the builder that. */
+        AutoCloseFD mountNs =
+            open_tree(sandboxTree.get(), "", OPEN_TREE_NAMESPACE | AT_RECURSIVE | AT_EMPTY_PATH | OPEN_TREE_CLOEXEC);
+        if (!mountNs)
+            throw SysError("making a mount namespace of the sandbox");
+        embryo.joinNamespace(CLONE_NEWNS, mountNs.get());
+
+        /* The build directory is in there, so only a thread that enters it
+           can open it. */
+        AutoCloseFD buildDirFd;
+        std::thread([&] {
+            try {
+                if (unshare(CLONE_FS) == -1)
+                    throw SysError("unsharing the working directory of a thread");
+                if (setns(mountNs.get(), CLONE_NEWNS) == -1)
+                    throw SysError("entering the sandbox's mount namespace");
+                buildDirFd = open(tmpDirInSandbox().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+                if (!buildDirFd)
+                    throw SysError("opening the build directory in the sandbox");
+            } catch (...) {
+                error = std::current_exception();
+            }
+        }).join();
+        if (error)
+            std::rethrow_exception(error);
+        return embryo.chdir(buildDirFd.get());
+    }
 
     /* The build directory, as the builder sees it. */
     auto buildDir = openat(sandboxTree.get(), tmpDirInSandbox().relative_path().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);

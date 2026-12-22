@@ -225,6 +225,7 @@ StringSet Settings::getDefaultSystemFeatures()
 
 #ifdef __linux__
     features.insert("uid-range");
+    features.insert("mount-namespace");
 #endif
 
 #ifdef __linux__

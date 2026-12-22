@@ -51,12 +51,13 @@ struct pidfd_config_dir
 
 constexpr uint32_t PIDFD_NS_SHARE = 1;
 constexpr uint32_t PIDFD_NS_NEW = 2;
+constexpr uint32_t PIDFD_NS_FD = 3;
 
 struct pidfd_config_ns
 {
     uint64_t type;
     uint32_t mode;
-    uint32_t reserved;
+    int32_t fd;
 };
 
 struct pidfd_config_ids
@@ -254,10 +255,18 @@ Embryo & Embryo::setNamespace(int type, bool newNamespace)
     pidfd_config_ns arg{
         .type = static_cast<uint64_t>(type),
         .mode = newNamespace ? PIDFD_NS_NEW : PIDFD_NS_SHARE,
-        .reserved = 0,
+        .fd = 0,
     };
     if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_NS, arg) == -1)
         throw SysError("choosing namespace 0x%x of a new process", type);
+    return *this;
+}
+
+Embryo & Embryo::joinNamespace(int type, Descriptor nsFd)
+{
+    pidfd_config_ns arg{.type = static_cast<uint64_t>(type), .mode = PIDFD_NS_FD, .fd = nsFd};
+    if (pidfdConfig(pidfd.get(), PIDFD_CONFIG_SET_NS, arg) == -1)
+        throw SysError("having a new process join a namespace of type 0x%x", type);
     return *this;
 }
 
@@ -304,7 +313,7 @@ Embryo & Embryo::setCgroup(Descriptor cgroupFd)
 
 AutoCloseFD Embryo::namespaceFd(int type)
 {
-    pidfd_config_ns arg{.type = static_cast<uint64_t>(type), .mode = 0, .reserved = 0};
+    pidfd_config_ns arg{.type = static_cast<uint64_t>(type), .mode = 0, .fd = 0};
     AutoCloseFD fd = pidfdConfig(pidfd.get(), PIDFD_CONFIG_GET_NS_FD, arg);
     if (!fd)
         throw SysError("opening namespace 0x%x of a new process", type);

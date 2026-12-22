@@ -64,6 +64,12 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
     bool canSandboxEmbryo();
 
     /**
+     * Whether the derivation asks for a mount namespace, with the
+     * `mount-namespace` system feature.
+     */
+    bool wantsMountNamespace();
+
+    /**
      * The sandbox's mount tree, built from the outside by
      * makeSandboxTree() as a detached tree: the embryonic builder gets its
      * root there, and is in no mount namespace at all.
