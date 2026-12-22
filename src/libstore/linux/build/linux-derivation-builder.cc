@@ -54,11 +54,6 @@
 #    define OPEN_TREE_CLOEXEC O_CLOEXEC
 #  endif
 
-static int open_tree(int dirfd, const char * filename, unsigned int flags)
-{
-    return ::syscall(__NR_open_tree, dirfd, filename, flags);
-}
-
 #endif
 
 #if !HAVE_MOVE_MOUNT
@@ -108,7 +103,24 @@ static int mount_setattr(int dirfd, const char * path, unsigned int flags, struc
 #  define OPEN_TREE_NAMESPACE (1 << 1)
 #endif
 
+#ifndef OPEN_TREE_USERNS
+#  define OPEN_TREE_USERNS (1 << 3)
+#endif
+
+#ifndef FSOPEN_USERNS
+#  define FSOPEN_USERNS 0x2
+#endif
+
 namespace nix {
+
+/* `open_tree(2)`. If `userNs` is given, it owns the new tree. That takes
+   privileges over it, rather than over our mount namespace. */
+static int openTree(int dirfd, const char * filename, unsigned int flags, Descriptor userNs)
+{
+    if (userNs != INVALID_DESCRIPTOR)
+        flags |= OPEN_TREE_USERNS;
+    return ::syscall(__NR_open_tree, dirfd, filename, flags, userNs);
+}
 
 #if HAVE_SECCOMP
 /* Add the rules of the builders' seccomp filter to `ctx`. */
@@ -331,7 +343,8 @@ static void doBind(
     const std::filesystem::path & chrootRootDirPath,
     bool optional = false,
     bool readOnly = false,
-    bool noSuid = false)
+    bool noSuid = false,
+    Descriptor userNs = INVALID_DESCRIPTOR)
 {
     /* `target` denotes a relative path inside the chroot directory. All operations happen
         relative to chrootRootDirFd. Bail out if the path is not what we expect. */
@@ -379,7 +392,7 @@ static void doBind(
             return fallbackBindMount(sourceFd, destFd);
 
         AutoCloseFD treeFd =
-            ::open_tree(sourceFd, "", OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH);
+            openTree(sourceFd, "", OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH, userNs);
 
         if (!treeFd) {
             if (errno != ENOSYS)
@@ -828,7 +841,7 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
 
 bool ChrootLinuxDerivationBuilder::canSandboxEmbryo()
 {
-    if (!embryosSupported() || drv.isBuiltin() || !buildUser || drvOptions.useUidRange(drv))
+    if (!embryosSupported() || drv.isBuiltin() || drvOptions.useUidRange(drv))
         return false;
     /* Dependencies are added to the tree that the namespace would be a copy
        of. */
@@ -841,15 +854,18 @@ bool ChrootLinuxDerivationBuilder::wantsMountNamespace()
 }
 
 /* Mount a new instance of the filesystem `fsType`, configured with
-   `options`, at `target` in the detached tree `tree`. */
+   `options`, at `target` in the detached tree `tree`. If `userNs` is given,
+   it is for that user namespace. */
 static void graftNewFs(
+    Descriptor userNs,
     Descriptor tree,
     const std::filesystem::path & target,
     const char * fsType,
     const std::vector<std::pair<std::string, std::string>> & options,
     std::optional<std::pair<std::string, Descriptor>> fdOption = std::nullopt)
 {
-    AutoCloseFD fsFd = syscall(SYS_fsopen, fsType, FSOPEN_CLOEXEC);
+    AutoCloseFD fsFd = syscall(
+        SYS_fsopen, fsType, FSOPEN_CLOEXEC | (userNs != INVALID_DESCRIPTOR ? FSOPEN_USERNS : 0), userNs);
     if (!fsFd)
         throw SysError("creating a %s filesystem", fsType);
     for (auto & [key, value] : options)
@@ -877,7 +893,8 @@ void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs)
        user, so there is nothing to make private or to unmount afterwards. */
     prepareSandboxDev();
 
-    sandboxTree = open_tree(AT_FDCWD, chrootRootDir.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+    sandboxTree = openTree(
+        AT_FDCWD, chrootRootDir.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC, sandboxUserNamespace.get());
     if (!sandboxTree)
         throw SysError("cloning the sandbox directory %s", PathFmt(chrootRootDir));
 
@@ -894,22 +911,23 @@ void ChrootLinuxDerivationBuilder::makeSandboxTree(Descriptor pidNs)
             chrootRootDir,
             chrootPath.optional,
             /*readOnly=*/isTargetInStore,
-            /*noSuid=*/isTargetInStore);
+            /*noSuid=*/isTargetInStore,
+            sandboxUserNamespace.get());
     }
 
     /* A new instance of procfs on /proc, for the builder's PID namespace. */
     createDirs(chrootRootDir / "proc");
-    graftNewFs(sandboxTree.get(), "proc", "proc", {}, std::pair<std::string, Descriptor>{"pidns", pidNs});
+    graftNewFs(sandboxUserNamespace.get(), sandboxTree.get(), "proc", "proc", {}, std::pair<std::string, Descriptor>{"pidns", pidNs});
 
     /* A new tmpfs on /dev/shm, so that whatever the builder puts there is
        cleaned up automatically. */
     if (pathExists("/dev/shm"))
-        graftNewFs(sandboxTree.get(), "dev/shm", "tmpfs", {{"size", store->getLocalSettings().sandboxShmSize}});
+        graftNewFs(sandboxUserNamespace.get(), sandboxTree.get(), "dev/shm", "tmpfs", {{"size", store->getLocalSettings().sandboxShmSize}});
 
     /* A new devpts on /dev/pts. */
     if (pathExists("/dev/pts/ptmx") && !pathExists(chrootRootDir / "dev" / "ptmx")
         && !pathsInChroot.count("/dev/pts")) {
-        graftNewFs(sandboxTree.get(), "dev/pts", "devpts", {{"mode", "0620"}, {"ptmxmode", "0666"}});
+        graftNewFs(sandboxUserNamespace.get(), sandboxTree.get(), "dev/pts", "devpts", {{"mode", "0620"}, {"ptmxmode", "0666"}});
         createSymlink("/dev/pts/ptmx", chrootRootDir / "dev" / "ptmx");
     }
 
@@ -924,18 +942,34 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
     if (usingUserNamespace) {
         /* Drop additional groups here because it can't be done
            after creating the new user namespace. */
-        embryo.setIds(getuid(), getgid(), std::vector<gid_t>{})
+        try {
+            embryo.setIds(getuid(), getgid(), std::vector<gid_t>{});
+        } catch (SysError & e) {
+            if (e.errNo != EPERM)
+                throw;
+            if (store->getLocalSettings().requireDropSupplementaryGroups)
+                throw Error(
+                    "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
+        }
+        embryo
             .setNamespace(CLONE_NEWUSER, true)
-            /* Map the sandbox user to the build user. */
+            /* Map the sandbox user to the build user, or to the calling user
+               (if build users are disabled). */
             .setIdMaps(
                 sandboxUid(),
-                buildUser->getUID(),
+                buildUser ? buildUser->getUID() : getuid(),
                 sandboxGid(),
-                buildUser->getGID(),
+                buildUser ? buildUser->getGID() : getgid(),
                 /*count=*/1,
                 /*denySetgroups=*/true);
+        /* We own that user namespace, so we are privileged over it and what
+           belongs to it even if we are not root. */
+        sandboxUserNamespace = embryo.namespaceFd(CLONE_NEWUSER);
     } else {
         debug("note: not using a user namespace");
+        if (!buildUser)
+            throw Error(
+                "cannot perform a sandboxed build because user namespaces are not enabled; check /proc/sys/user/max_user_namespaces");
         embryo.setNamespace(CLONE_NEWUSER, false);
     }
 
@@ -957,12 +991,15 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
 
     /* Set up the new UTS and network namespaces from a thread that enters
        them, rather than from the builder itself. Only that thread enters
-       them, and it exits when done. */
+       them, and it exits when done. If we are not root, entering them takes
+       `no_new_privs`, which also is per thread. */
     auto utsNs = embryo.namespaceFd(CLONE_NEWUTS);
     auto netNs = derivationType.isSandboxed() ? embryo.namespaceFd(CLONE_NEWNET) : AutoCloseFD{};
     std::exception_ptr error;
     std::thread([&] {
         try {
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
+                throw SysError("setting no_new_privs for a thread");
             if (setns(utsNs.get(), CLONE_NEWUTS) == -1)
                 throw SysError("entering the sandbox's UTS namespace");
             /* Set the hostname etc. to fixed values. */
@@ -1000,7 +1037,11 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
     if (wantsMountNamespace()) {
         /* Make the tree a mount namespace, and give the builder that. */
         AutoCloseFD mountNs =
-            open_tree(sandboxTree.get(), "", OPEN_TREE_NAMESPACE | AT_RECURSIVE | AT_EMPTY_PATH | OPEN_TREE_CLOEXEC);
+            openTree(
+                sandboxTree.get(),
+                "",
+                OPEN_TREE_NAMESPACE | AT_RECURSIVE | AT_EMPTY_PATH | OPEN_TREE_CLOEXEC,
+                sandboxUserNamespace.get());
         if (!mountNs)
             throw SysError("making a mount namespace of the sandbox");
         embryo.joinNamespace(CLONE_NEWNS, mountNs.get());
@@ -1012,6 +1053,8 @@ Embryo & ChrootLinuxDerivationBuilder::confineEmbryo(Embryo & embryo)
             try {
                 if (unshare(CLONE_FS) == -1)
                     throw SysError("unsharing the working directory of a thread");
+                if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
+                    throw SysError("setting no_new_privs for a thread");
                 if (setns(mountNs.get(), CLONE_NEWNS) == -1)
                     throw SysError("entering the sandbox's mount namespace");
                 buildDirFd = open(tmpDirInSandbox().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
@@ -1367,7 +1410,8 @@ void ChrootLinuxDerivationBuilder::addDependencyImpl(const StorePath & path)
             chrootRootDir,
             /*optional=*/false,
             /*readOnly=*/true,
-            /*noSuid=*/true);
+            /*noSuid=*/true,
+            sandboxUserNamespace.get());
         return;
     }
 
